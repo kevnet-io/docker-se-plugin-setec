@@ -1,0 +1,99 @@
+#!/bin/zsh
+#
+# Renders the LaunchAgent plist template, filling in the absolute paths and the
+# setec server URL that launchd can't work out for itself.
+#
+# Values are written with PlistBuddy rather than substituted as text, so the
+# plist is edited as a data structure and characters that are markup in XML
+# ('&' and '<' in a URL query string, say) need no escaping from us.
+#
+# PlistBuddy has one sharp edge that this script guards against: it parses the
+# whole `-c` command with its own quoting rules, and there's no way to pass a
+# value as a separate argument. A value containing a single quote breaks that
+# parse, and PlistBuddy then leaves the entry untouched and still exits 0. So
+# every write is read back and compared, and the template's placeholders are
+# left in place as sentinels — a silent no-op shows up as a leftover token
+# rather than as a plist that installs and then misbehaves.
+
+set -euo pipefail
+
+PROGRAM=${0:t}
+PLIST_BUDDY=/usr/libexec/PlistBuddy
+
+die() {
+  print -u2 -r -- "$PROGRAM: $*"
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: render-plist TEMPLATE OUTPUT
+
+Renders the LaunchAgent plist TEMPLATE to OUTPUT, setting:
+
+  :ProgramArguments:0                    <- $INSTALLED_BINARY
+  :StandardOutPath, :StandardErrorPath   <- $LOG_DIR, named after the binary
+  :EnvironmentVariables:SETEC_SERVER     <- $SETEC_SERVER
+
+All three environment variables are required.
+EOF
+  exit 2
+}
+
+(( $# == 2 )) || usage
+template_path=$1
+output_path=$2
+
+[[ -r $template_path ]] || die "cannot read template: $template_path"
+[[ -x $PLIST_BUDDY ]] || die "PlistBuddy not found at $PLIST_BUDDY (this script is macOS-only)"
+
+: ${INSTALLED_BINARY:?is required (absolute path to the installed binary)}
+: ${LOG_DIR:?is required (absolute path to the log directory)}
+: ${SETEC_SERVER:?is required (e.g. https://setec.your-tailnet.ts.net)}
+
+# Sets one key and confirms the value actually landed. A wrong key path makes
+# PlistBuddy exit non-zero on its own; a value its parser chokes on does not,
+# which is what the read-back is for.
+set_value() {
+  local keypath=$1 value=$2 got
+
+  $PLIST_BUDDY -c "Set $keypath '$value'" $work_path >/dev/null \
+    || die "setting $keypath failed (does the template define it?)"
+
+  got=$($PLIST_BUDDY -c "Print $keypath" $work_path) \
+    || die "reading back $keypath failed"
+
+  # Quote the right-hand side: unquoted, zsh treats it as a glob pattern.
+  [[ $got == "$value" ]] \
+    || die "value for $keypath did not survive PlistBuddy: wanted ${(qq)value}, got ${(qq)got}"
+}
+
+# Build in a temp file and move it into place only once every check has
+# passed. PlistBuddy edits in place, so writing straight to $output_path would
+# leave a half-rendered plist behind whenever a later value failed to land.
+mkdir -p ${output_path:h}
+work_path=$(mktemp "${output_path}.XXXXXX")
+trap 'rm -f $work_path' EXIT
+cp $template_path $work_path
+
+# Log files are named after the binary, so the plist and the installed
+# executable can't drift apart.
+log_base=${INSTALLED_BINARY:t}
+
+set_value :ProgramArguments:0 $INSTALLED_BINARY
+set_value :StandardOutPath $LOG_DIR/$log_base.log
+set_value :StandardErrorPath $LOG_DIR/$log_base.err
+set_value :EnvironmentVariables:SETEC_SERVER $SETEC_SERVER
+
+# Belt and braces for the silent-no-op case above: if any write quietly did
+# nothing, its placeholder is still sitting in the output. Installing that
+# would hand launchd a program path that doesn't exist, which fails in a far
+# more confusing way than this does.
+if remaining=$(grep -o '__[A-Z][A-Z0-9_]*__' $work_path | head -1) && [[ -n $remaining ]]; then
+  die "unsubstituted placeholder $remaining in rendered plist"
+fi
+
+plutil -lint $work_path >/dev/null || die "rendered plist is not valid"
+
+mv $work_path $output_path
+trap - EXIT

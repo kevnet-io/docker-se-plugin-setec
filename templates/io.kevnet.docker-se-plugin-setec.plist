@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  This is a template, not something to install as-is: the placeholder tokens
+  below are filled in by `make install` before it's copied to
+  ~/Library/LaunchAgents. Use `make setup` rather than bootstrapping this
+  file directly.
+
+  KeepAlive + ThrottleInterval handles the ordering problem: if Docker Desktop
+  isn't up yet the dial fails, the process exits, and launchd retries.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.kevnet.docker-se-plugin-setec</string>
+
+  <!-- launchd doesn't expand ~ or $HOME here, so `make install` renders the
+       absolute path in. Array elements are argv entries rather than a shell
+       command line, so the space in "Application Support" needs no quoting
+       and launchd execs the binary directly. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>__INSTALLED_BINARY__</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SETEC_SERVER</key>
+    <string>__SETEC_SERVER__</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <!-- Don't hammer the socket while Docker Desktop is still starting. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <!-- ~/Library/Logs rather than /tmp: these paths can't expand $HOME either,
+       so `make install` renders the absolute paths in. /tmp is world-writable,
+       which lets another local user pre-create or symlink the file launchd is
+       about to open.
+
+       The plugin logs to stdout and reserves stderr for fatal startup errors,
+       so anything in the .err file is a real failure. -->
+  <key>StandardOutPath</key>
+  <string>__STANDARD_OUT_PATH__</string>
+  <key>StandardErrorPath</key>
+  <string>__STANDARD_ERROR_PATH__</string>
+</dict>
+</plist>

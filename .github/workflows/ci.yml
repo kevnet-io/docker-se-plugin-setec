@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # macOS is the only platform this is known to work on (the engine socket
+    # path in internal/dockerengine is Docker Desktop's macOS location), so
+    # that's what we test on.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # These run the same Makefile targets a contributor runs locally, so
+      # there's one definition of "lint", "test" and "vuln" rather than two
+      # that can drift apart.
+      - name: Lint
+        run: make lint
+
+      - name: Test
+        run: make test
+
+      - name: Build
+        run: make build
+
+      - name: Vulnerability scan
+        run: make vuln
+
+      - name: Check the launchd plist template is well-formed
+        run: plutil -lint templates/io.kevnet.docker-se-plugin-setec.plist
+
+      # The rendered plist is what actually gets installed, so check the values
+      # as launchd would parse them rather than only linting the template. A
+      # URL with '&', '<' and '|' in it is the case that breaks naive text
+      # substitution.
+      - name: Check plist rendering round-trips hostile values
+        run: |
+          server='https://setec.example.ts.net/?a=1&b=2&c=<x>|y'
+          make plist SETEC_SERVER="$server"
+          rendered=dist/io.kevnet.docker-se-plugin-setec.plist
+
+          got_server=$(plutil -extract EnvironmentVariables.SETEC_SERVER raw "$rendered")
+          if [ "$got_server" != "$server" ]; then
+            echo "SETEC_SERVER did not round-trip:"
+            echo "  want: $server"
+            echo "  got:  $got_server"
+            exit 1
+          fi
+
+          # ProgramArguments[0] must be the single binary path, space and all.
+          got_program=$(plutil -extract ProgramArguments.0 raw "$rendered")
+          case "$got_program" in
+            */Library/Application\ Support/*/docker-se-plugin-setec) ;;
+            *) echo "unexpected ProgramArguments.0: $got_program"; exit 1 ;;
+          esac
+          if [ "$(plutil -extract ProgramArguments raw "$rendered" | wc -l)" -ne 1 ]; then
+            echo "ProgramArguments should hold exactly one argv entry"
+            plutil -extract ProgramArguments raw "$rendered"
+            exit 1
+          fi
+
+      - name: Check plist rendering rejects a missing SETEC_SERVER
+        run: |
+          if make plist SETEC_SERVER= 2>/dev/null; then
+            echo "expected 'make plist' to fail without SETEC_SERVER"
+            exit 1
+          fi
+
+      # PlistBuddy takes its whole command as one string and parses it with its
+      # own quoting rules, so a value containing a quote or a backslash can be
+      # mangled or dropped. render-plist reads every value back to catch that;
+      # this makes sure it stays loud rather than silently installing a plist
+      # with the wrong value in it.
+      - name: Check plist rendering rejects values PlistBuddy would mangle
+        run: |
+          make plist SETEC_SERVER='https://setec.example.ts.net/good'
+          rendered=dist/io.kevnet.docker-se-plugin-setec.plist
+          before=$(plutil -extract EnvironmentVariables.SETEC_SERVER raw "$rendered")
+
+          for bad in 'https://x.ts.net/a\b' "https://x.ts.net/it's"; do
+            if make plist SETEC_SERVER="$bad" 2>/dev/null; then
+              echo "expected 'make plist' to reject $bad"
+              exit 1
+            fi
+          done
+
+          # A rejected render must leave the previous output untouched.
+          after=$(plutil -extract EnvironmentVariables.SETEC_SERVER raw "$rendered")
+          if [ "$after" != "$before" ]; then
+            echo "a failed render modified the output plist: $before -> $after"
+            exit 1
+          fi
+          if ls dist/*.plist.* >/dev/null 2>&1; then
+            echo "a failed render left temp files behind:"
+            ls dist/*.plist.*
+            exit 1
+          fi
